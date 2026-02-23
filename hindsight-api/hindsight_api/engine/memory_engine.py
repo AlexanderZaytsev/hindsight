@@ -11,6 +11,7 @@ This implements a sophisticated memory architecture that combines:
 
 import asyncio
 import contextvars
+import functools
 import json
 import logging
 import time
@@ -151,7 +152,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from .cross_encoder import CrossEncoderModel
-from .embeddings import Embeddings, create_embeddings_from_env
+from .embeddings import Embeddings, OpenAIEmbeddings, create_embeddings_from_env
 from .interface import MemoryEngineInterface
 
 if TYPE_CHECKING:
@@ -540,6 +541,63 @@ class MemoryEngine(MemoryEngineInterface):
 
         _current_schema.set(tenant_context.schema_name)
         return tenant_context.schema_name
+
+    @functools.lru_cache(maxsize=64)
+    def _resolve_llm_config(self, default_config_id: int, llm_api_key: str, llm_base_url: str | None = None) -> LLMConfig:
+        """
+        Resolve LLM config with optional per-request credential overrides.
+
+        Uses LRU cache so the same (config, key, url) triple returns the same LLMProvider instance,
+        avoiding repeated client construction.
+
+        Args:
+            default_config_id: id() of the default LLMConfig (used as cache key)
+            llm_api_key: Override API key
+            llm_base_url: Override base URL (optional)
+
+        Returns:
+            LLMProvider with overridden credentials, or the default if no override.
+        """
+        # Reverse-lookup the actual config object from its id
+        for cfg in (self._retain_llm_config, self._reflect_llm_config, self._consolidation_llm_config, self._llm_config):
+            if id(cfg) == default_config_id:
+                return cfg.with_credentials(api_key=llm_api_key, base_url=llm_base_url)
+        # Fallback: shouldn't happen, but create from the default memory config
+        return self._llm_config.with_credentials(api_key=llm_api_key, base_url=llm_base_url)
+
+    @functools.lru_cache(maxsize=64)
+    def _resolve_embeddings(self, embeddings_api_key: str) -> Embeddings:
+        """
+        Resolve embeddings with optional per-request API key override.
+
+        Only works when the default embeddings provider is OpenAIEmbeddings (the common case
+        for multi-tenant deployments routing through an OpenAI-compatible proxy).
+
+        Args:
+            embeddings_api_key: Override API key
+
+        Returns:
+            Embeddings instance with overridden key, or the default if not OpenAIEmbeddings.
+        """
+        if isinstance(self.embeddings, OpenAIEmbeddings):
+            return self.embeddings.with_api_key(embeddings_api_key)
+        logger.warning(
+            f"Embeddings override requested but provider is {self.embeddings.provider_name}, "
+            "not OpenAI. Falling back to default embeddings."
+        )
+        return self.embeddings
+
+    def _get_effective_llm_config(self, default_config: LLMConfig, request_context: "RequestContext") -> LLMConfig:
+        """Get effective LLM config, applying per-request overrides if present."""
+        if request_context and request_context.llm_api_key:
+            return self._resolve_llm_config(id(default_config), request_context.llm_api_key, request_context.llm_base_url)
+        return default_config
+
+    def _get_effective_embeddings(self, request_context: "RequestContext") -> Embeddings:
+        """Get effective embeddings, applying per-request overrides if present."""
+        if request_context and request_context.embeddings_api_key:
+            return self._resolve_embeddings(request_context.embeddings_api_key)
+        return self.embeddings
 
     async def _handle_batch_retain(self, task_dict: dict[str, Any]):
         """
@@ -1941,12 +1999,16 @@ class MemoryEngine(MemoryEngineInterface):
             # Resolve bank-specific config for this operation
             resolved_config = await self._config_resolver.resolve_full_config(bank_id, request_context)
 
+            # Resolve per-request overrides for LLM and embeddings
+            effective_llm = self._get_effective_llm_config(self._retain_llm_config, request_context)
+            effective_embeddings = self._get_effective_embeddings(request_context)
+
             # Create parent span for retain operation
             with create_operation_span("retain", bank_id):
                 return await orchestrator.retain_batch(
                     pool=pool,
-                    embeddings_model=self.embeddings,
-                    llm_config=self._retain_llm_config,
+                    embeddings_model=effective_embeddings,
+                    llm_config=effective_llm,
                     entity_resolver=self.entity_resolver,
                     format_date_fn=self._format_readable_date,
                     duplicate_checker_fn=self._find_duplicate_facts_batch,
@@ -2338,6 +2400,9 @@ class MemoryEngine(MemoryEngineInterface):
 
         tracer_otel = get_tracer()
 
+        # Resolve per-request embeddings override
+        effective_embeddings = self._get_effective_embeddings(request_context)
+
         try:
             # Step 1: Generate query embedding (for semantic search)
             step_start = time.time()
@@ -2347,7 +2412,7 @@ class MemoryEngine(MemoryEngineInterface):
             embedding_span.set_attribute("hindsight.query", query[:100])
 
             try:
-                query_embedding = embedding_utils.generate_embedding(self.embeddings, query)
+                query_embedding = embedding_utils.generate_embedding(effective_embeddings, query)
                 step_duration = time.time() - step_start
                 log_buffer.append(f"  [1] Generate query embedding: {step_duration:.3f}s")
             finally:
@@ -4283,12 +4348,16 @@ class MemoryEngine(MemoryEngineInterface):
         last_consolidated_at = bank_stats.last_consolidated_at if hasattr(bank_stats, "last_consolidated_at") else None
         pending_consolidation = bank_stats.pending_consolidation if hasattr(bank_stats, "pending_consolidation") else 0
 
+        # Resolve per-request overrides for LLM and embeddings
+        effective_llm = self._get_effective_llm_config(self._reflect_llm_config, request_context)
+        effective_embeddings = self._get_effective_embeddings(request_context)
+
         # Create tool callbacks that acquire connections only when needed
         from .retain import embedding_utils
 
         async def search_mental_models_fn(q: str, max_results: int = 5) -> dict[str, Any]:
             # Generate embedding for the query
-            embeddings = await embedding_utils.generate_embeddings_batch(self.embeddings, [q])
+            embeddings = await embedding_utils.generate_embeddings_batch(effective_embeddings, [q])
             query_embedding = embeddings[0]
             async with pool.acquire() as conn:
                 return await tool_search_mental_models(
@@ -4360,7 +4429,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             agent_result = await run_reflect_agent(
-                llm_config=self._reflect_llm_config,
+                llm_config=effective_llm,
                 bank_id=bank_id,
                 query=query,
                 bank_profile=profile,

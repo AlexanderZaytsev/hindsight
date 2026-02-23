@@ -22,6 +22,9 @@ class RequestContext:
     tenant_id: str | None = None  # Tenant identifier (set by extension after auth)
     internal: bool = False  # True for background/internal operations (skips extension auth)
     user_initiated: bool = False  # True for async operations that originated from a user request
+    llm_api_key: str | None = None  # Override LLM API key for this request
+    llm_base_url: str | None = None  # Override LLM base URL for this request
+    embeddings_api_key: str | None = None  # Override embeddings API key for this request
 
 
 from pgvector.sqlalchemy import Vector

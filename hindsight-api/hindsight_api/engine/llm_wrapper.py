@@ -375,6 +375,18 @@ class LLMProvider:
             return self._provider_impl._client
         return None
 
+    def with_credentials(self, api_key: str, base_url: str | None = None) -> "LLMProvider":
+        """Create a new LLMProvider with overridden credentials."""
+        return LLMProvider(
+            provider=self.provider,
+            api_key=api_key,
+            base_url=base_url or self.base_url,
+            model=self.model,
+            reasoning_effort=self.reasoning_effort,
+            groq_service_tier=self.groq_service_tier,
+            openai_service_tier=self.openai_service_tier,
+        )
+
     async def verify_connection(self) -> None:
         """
         Verify that the LLM provider is configured correctly by making a simple test call.

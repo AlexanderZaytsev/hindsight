@@ -1723,15 +1723,23 @@ def create_app(
 def _register_routes(app: FastAPI):
     """Register all API routes on the given app instance."""
 
-    def get_request_context(authorization: str | None = Header(default=None)) -> RequestContext:
+    def get_request_context(
+        authorization: str | None = Header(default=None),
+        x_llm_api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+        x_llm_base_url: str | None = Header(default=None, alias="X-LLM-Base-URL"),
+        x_embeddings_api_key: str | None = Header(default=None, alias="X-Embeddings-API-Key"),
+    ) -> RequestContext:
         """
-        Extract request context from Authorization header.
+        Extract request context from headers.
 
         Supports:
         - Bearer token: "Bearer <api_key>"
         - Direct API key: "<api_key>"
+        - X-LLM-API-Key: Override LLM API key for this request
+        - X-LLM-Base-URL: Override LLM base URL for this request
+        - X-Embeddings-API-Key: Override embeddings API key for this request
 
-        Returns RequestContext with extracted API key (may be None if no auth header).
+        Returns RequestContext with extracted API key and optional LLM/embeddings overrides.
         """
         api_key = None
         if authorization:
@@ -1739,7 +1747,12 @@ def _register_routes(app: FastAPI):
                 api_key = authorization[7:].strip()
             else:
                 api_key = authorization.strip()
-        return RequestContext(api_key=api_key)
+        return RequestContext(
+            api_key=api_key,
+            llm_api_key=x_llm_api_key,
+            llm_base_url=x_llm_base_url,
+            embeddings_api_key=x_embeddings_api_key,
+        )
 
     # Global exception handler for authentication errors
     @app.exception_handler(AuthenticationError)

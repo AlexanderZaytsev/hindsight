@@ -412,6 +412,19 @@ class OpenAIEmbeddings(Embeddings):
             raise RuntimeError("Embeddings not initialized. Call initialize() first.")
         return self._dimension
 
+    def with_api_key(self, api_key: str) -> "OpenAIEmbeddings":
+        """Create a new OpenAIEmbeddings with overridden API key."""
+        clone = OpenAIEmbeddings(
+            api_key=api_key,
+            model=self.model,
+            base_url=self.base_url,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+        )
+        # Carry over detected dimension so the clone doesn't need to re-initialize
+        clone._dimension = self._dimension
+        return clone
+
     async def initialize(self) -> None:
         """Initialize the OpenAI client and detect dimension."""
         if self._client is not None:
